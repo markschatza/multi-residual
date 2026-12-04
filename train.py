@@ -5,14 +5,13 @@ import json
 import math
 import time
 from contextlib import nullcontext
-from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
 import torch
 from torch.nn import functional as F
 
-from models import Qwen4HybridConfig, Qwen4HybridLM
+from backends import BACKENDS, build_model, checkpoint_backend, checkpoint_config, logits_for
 
 
 def select_device(name):
@@ -52,7 +51,7 @@ class Packs:
 def summed_nll(model, packs, indices, device):
     inputs, targets = packs.batch(indices, device)
     with precision(device):
-        logits = model(inputs)
+        logits = logits_for(model, inputs)
         return F.cross_entropy(logits.float().flatten(0, 1), targets.flatten(),
                                ignore_index=0, reduction="sum")
 
@@ -76,6 +75,7 @@ def save_checkpoint(path, checkpoint):
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--backend", choices=BACKENDS, help="model backend (default custom, inherited on resume)")
     p.add_argument("--n-streams", type=int, help="residual streams (default 4)")
     p.add_argument("--seed", type=int, help="initialization and shuffle seed (default 17)")
     p.add_argument("--epochs", type=int, help="total epochs (default 6, inherited on resume)")
@@ -122,12 +122,12 @@ def main():
         raise ValueError("Training data manifest differs from checkpoint")
     train = Packs(args.data_dir, "train", manifest)
     dev = Packs(args.data_dir, "dev", manifest)
-    cfg = Qwen4HybridConfig(**ckpt["config"]) if ckpt else Qwen4HybridConfig(
-        n_streams=settings["n_streams"], vocab_size=manifest["vocab_size"],
-        max_seq_len=manifest["seq_len"])
     device = select_device(args.device)
     torch.random.default_generator.manual_seed(settings["seed"])
-    model = Qwen4HybridLM(cfg).to(device)
+    backend = checkpoint_backend(args.backend, ckpt)
+    model = build_model(backend, config=ckpt["config"] if ckpt else None,
+                        n_streams=settings["n_streams"], vocab_size=manifest["vocab_size"],
+                        seq_len=manifest["seq_len"], device=device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=settings["lr"])
     epoch = cursor = step = 0
     best = math.inf
@@ -139,8 +139,9 @@ def main():
         best, history = ckpt["best_nll"], ckpt["history"]
         del ckpt
     runner = torch.compile(model) if args.compile else model
+    run_prefix = "" if backend == "custom" else f"{backend}-"
     out = args.out_dir or (args.resume.parent if args.resume else
-                           Path("runs") / f"s{settings['n_streams']}-seed{settings['seed']}")
+                           Path("runs") / f"{run_prefix}s{settings['n_streams']}-seed{settings['seed']}")
     if not args.bench:
         out.mkdir(exist_ok=True, parents=True)
         if args.resume:
@@ -179,7 +180,8 @@ def main():
             improved = nll < best
             best = min(best, nll)
             done = cursor == len(train)
-            checkpoint = dict(config=asdict(cfg), model=model.state_dict(), optimizer=optimizer.state_dict(),
+            checkpoint = dict(backend=backend, config=checkpoint_config(model), model=model.state_dict(),
+                              optimizer=optimizer.state_dict(),
                               settings=settings, epochs=epochs, manifest_sha256=fingerprint,
                               tokenizer_sha256=manifest["tokenizer_sha256"], step=step,
                               epoch=epoch + int(done), cursor=0 if done else cursor,

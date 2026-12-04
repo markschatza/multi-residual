@@ -1,8 +1,43 @@
 # BabyLM Strict-Small hybrid decoder
 
-Train a 31.2M-parameter causal language model on the 10M-word BabyLM 2026 Strict-Small corpus. The four-stream Qwen 4–style model and the one-stream Qwen 3.5–style baseline share the same attention, MLP, tokenizer, and training schedule.
+Train a causal language model on the 10M-word BabyLM 2026 Strict-Small corpus. The default `custom` backend provides matched four-stream and one-stream models. The `upstream-qwen4` backend runs the randomly initialized Transformers text decoder with the same packed targets, trainer and evaluator.
 
-## Train on a cloud H100 or A100
+## Upstream Qwen 4
+
+The branch pins Transformers commit `e5f7ee364564d7ab48ae13507bbbb7bd4326fbda` and imports its `Qwen4ForCausalLM` directly. Both model source files carry the notice “Copyright 2026 The Qwen Team and The HuggingFace Inc. team. All rights reserved.” The package preserves those headers and its Apache-2.0 license. [Model source](https://github.com/huggingface/transformers/blob/e5f7ee364564d7ab48ae13507bbbb7bd4326fbda/src/transformers/models/qwen4/modeling_qwen4.py) · [Configuration](https://github.com/huggingface/transformers/blob/e5f7ee364564d7ab48ae13507bbbb7bd4326fbda/src/transformers/models/qwen4/configuration_qwen4.py) · [License](https://github.com/huggingface/transformers/blob/e5f7ee364564d7ab48ae13507bbbb7bd4326fbda/LICENSE)
+
+Use a separate Python 3.12+ environment for upstream. The pin requires newer Tokenizers and Hugging Face Hub versions than the custom environment. Use PyTorch 2.8+ for QSA’s int32 scatter indices. The full CPU suite ran on 2.11.0+cpu, and the 512-token mask and backward/causality checks also passed on 2.8.0+cpu. The following commands reuse an image's existing PyTorch and prepared data. Run `python prep.py` first if you need the corpus.
+
+```bash
+python3 -m venv --system-site-packages .venv/upstream
+source .venv/upstream/bin/activate
+python -m pip install -r requirements-upstream-qwen4.txt
+CUDA_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" python train.py --device cpu --backend upstream-qwen4
+CUDA_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" python eval.py --device cpu \
+  --ckpt runs/upstream-qwen4-s4-seed17/best.pt --fast --blimp-paradigm adjunct_island --limit-per-file 1
+```
+
+On a CUDA cloud image, select `--device cuda` with the accelerator visible. Training saves the backend, resolved text config, SDPA implementation and weights. Resume and evaluation infer the backend from the checkpoint. Older checkpoints load as `custom`.
+
+| Upstream text configuration for the standard packs | Value |
+| --- | --- |
+| Vocabulary, context, special IDs | 16,384 tokens, 512 positions, pad/BOS/EOS = 0/1/2, tied embeddings |
+| Backbone | 12 layers, width 384, SiLU MLP width 1,152, initialization std 0.02, RMSNorm epsilon 1e-6 |
+| Layer schedule | `full_attention_interval=4` resolves to indexed attention at zero-based layers 3, 7 and 11, with nine linear-attention layers |
+| Indexed attention | 6 query heads, 2 K/V heads, head dimension 64, full default RoPE with theta 10,000, no projection bias, zero attention dropout |
+| QSA indexer | 6 query heads, 1 key head, head dimension 64, token budget 512, compression ratio 4 |
+| DeltaNet | 6 key heads and 6 value heads, both dimension 64, convolution width 4, default SiLU output gate |
+| Hyper-connections | 4 streams, mixer rank 64 |
+| Execution | SDPA, cache disabled for full-sequence training and scoring |
+| Unique parameters | **36,175,788**, counting the tied matrix once |
+
+**Indexed attention at 512 tokens.** For each query the indexer mean-pools visible keys in complete groups of four, normalizes and rotates the pooled keys, scores blocks, then selects up to 128 whole blocks plus the visible tail of 0–3 tokens. At length 512 all complete blocks fit. All three measured masks matched the dense causal triangle at every query. The code still computes scores and top-k per query, scatters a Boolean mask, and runs grouped-query attention with Q/K RMSNorm, RoPE and a sigmoid output gate. Pruning first becomes possible at 516 visible tokens, when 129 complete blocks compete for 128 slots. Only the integer top-k indices enter the mask. The LM loss therefore leaves the indexer projection and both indexer norms without gradients. A separate test probes their gradients from the pre-selection scores. [Upstream indexer and attention](https://github.com/huggingface/transformers/blob/e5f7ee364564d7ab48ae13507bbbb7bd4326fbda/src/transformers/models/qwen4/modeling_qwen4.py#L128-L371)
+
+**Gated residuals.** Each token begins with four copies of its embedding. Before each mixer and MLP, `Qwen4TextGatedResidual` RMS-normalizes each stream and uses a rank-64 down/SiLU/up projection followed by a sigmoid to weight each feature of each stream. It averages those weighted features for the sublayer input. A separate projection produces one injection weight per stream, `2 × sigmoid(projection / 4)`, to add the sublayer output back to the original streams. A final read-only mixer combines the streams for the tied LM head. [Upstream gated residual and decoder](https://github.com/huggingface/transformers/blob/e5f7ee364564d7ab48ae13507bbbb7bd4326fbda/src/transformers/models/qwen4/modeling_qwen4.py#L916-L1014)
+
+**DeltaNet and devices.** At length 512 the CPU reference runs a causal depthwise convolution and eight 64-token chunks of the gated delta recurrence per linear-attention layer. It L2-normalizes Q/K, learns the update strength and decay, then applies per-head RMSNorm and a SiLU output gate. CPU verification used FP32. Upstream can dispatch to compatible `flash-linear-attention` and `causal-conv1d` packages on CUDA. These accelerators are optional, and CUDA execution was outside this verification. [Upstream DeltaNet](https://github.com/huggingface/transformers/blob/e5f7ee364564d7ab48ae13507bbbb7bd4326fbda/src/transformers/models/qwen4/modeling_qwen4.py#L729-L914) · [Kernel dispatch](https://github.com/huggingface/transformers/blob/e5f7ee364564d7ab48ae13507bbbb7bd4326fbda/src/transformers/integrations/hub_kernels.py#L543-L630)
+
+## Train the custom model on a cloud H100 or A100
 
 Start in the repository root on a single-GPU Linux image with Python 3.12+ and a working PyTorch 2.5+ installation for the image's CUDA runtime. The virtual environment below reuses that installation.
 
@@ -32,7 +67,7 @@ python train.py --device cuda --compile --bench --max-steps 10
 
 Resume restores AdamW, the epoch permutation and cursor, metrics history, and the original run settings. `--max-steps` counts absolute optimizer updates. Benchmark mode uses training packs and skips dev scoring and checkpoint writes.
 
-## Model
+## Custom model
 
 | Component | Configuration |
 | --- | --- |
@@ -84,3 +119,9 @@ CUDA_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" .venv/bin/pytest -q tests/test_m
 ```
 
 The suite checks both parameter counts and weight tying, identity residual initialization, FP64 and FP32 recurrence outputs and gradients, strict prefix causality, padding, and a 60-step four-stream overfit.
+
+In the upstream environment, run both suites on CPU. The upstream suite checks the 512-token QSA masks, gradient connectivity, strict causality, checkpoint parity, a two-step train/resume run and single-example BLiMP scoring.
+
+```bash
+CUDA_VISIBLE_DEVICES="" ROCR_VISIBLE_DEVICES="" .venv/upstream/bin/python -m pytest -q tests/test_upstream_qwen4.py tests/test_models.py
+```

@@ -1,0 +1,7 @@
+# Install in a separate environment from requirements.txt (different tokenizer and Hub versions).
+# The pinned QSA indexer scatters int32 indices (supported since PyTorch 2.8).
+torch>=2.8,<3
+numpy>=1.26
+tqdm>=4.66
+pytest>=8
+transformers @ https://github.com/huggingface/transformers/archive/e5f7ee364564d7ab48ae13507bbbb7bd4326fbda.tar.gz

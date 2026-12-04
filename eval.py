@@ -14,7 +14,7 @@ from tokenizers import Tokenizer
 from torch.nn import functional as F
 from tqdm import tqdm
 
-from models import Qwen4HybridConfig, Qwen4HybridLM
+from backends import BACKENDS, build_model, checkpoint_backend, context_length, logits_for
 from train import precision, select_device
 
 REPO = "BabyLM-community/BabyLM-2026-Strict-Evals"
@@ -38,7 +38,7 @@ def log_likelihoods(model, tokenizer, pairs, device):
     texts = [prefix + completion for prefix, completion in pairs]
     encodings = tokenizer.encode_batch(texts, add_special_tokens=False)
     width = max(len(e.ids) for e in encodings)
-    if width > model.cfg.max_seq_len:
+    if width > context_length(model):
         raise ValueError(f"Evaluation example exceeds model context ({width} tokens)")
     inputs, targets = [], []
     for (prefix, _), enc in zip(pairs, encodings, strict=True):
@@ -53,7 +53,7 @@ def log_likelihoods(model, tokenizer, pairs, device):
     x = torch.tensor(inputs, device=device)
     y = torch.tensor(targets, device=device)
     with precision(device):
-        logits = model(x)
+        logits = logits_for(model, x)
         nll = F.cross_entropy(logits.float().transpose(1, 2), y, ignore_index=0, reduction="none")
     scores = -nll.sum(-1)
     if not scores.isfinite().all():
@@ -96,6 +96,8 @@ def summarize(files, coverage):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--backend", choices=BACKENDS, help="require this backend (default: infer from checkpoint)")
+    p.add_argument("--blimp-paradigm", help="score only this BLiMP paradigm, e.g. adjunct_island")
     p.add_argument("--ckpt", type=Path, required=True)
     p.add_argument("--tokenizer", type=Path, default=Path("data/tokenizer.json"))
     p.add_argument("--out", type=Path, default=Path("eval_results.json"))
@@ -113,17 +115,23 @@ def main():
     tok = Tokenizer.from_file(str(args.tokenizer))
     tok.encode_special_tokens = True
     device = select_device(args.device)
-    model = Qwen4HybridLM(Qwen4HybridConfig(**ckpt["config"]))
+    backend = checkpoint_backend(args.backend, ckpt)
+    model = build_model(backend, config=ckpt["config"], device=device)
     model.load_state_dict(ckpt["model"])
-    model.to(device).eval()
+    model.eval()
     results = dict(dataset=REPO, revision=REVISION, checkpoint=str(args.ckpt), step=ckpt["step"],
-                   temperature=1.0, limit_per_file=args.limit_per_file, tasks={})
+                   temperature=1.0, backend=backend, limit_per_file=args.limit_per_file, tasks={})
     del ckpt
     split = "fast_eval" if args.fast else "full_eval"
     folders = {"blimp": "blimp_fast" if args.fast else "blimp_filtered",
                "entity_tracking": "entity_tracking_fast" if args.fast else "entity_tracking"}
     base = f"evaluation_data/{split}"
     patterns = [f"{base}/{folder}/*.jsonl" for folder in folders.values()] + [EWOK]
+    if args.blimp_paradigm:
+        if not all(c.isalnum() or c == "_" for c in args.blimp_paradigm):
+            p.error("BLiMP paradigm must be a file stem containing letters, digits, or underscores")
+        folders = {"blimp": folders["blimp"]}
+        patterns = [f"{base}/{folders['blimp']}/{args.blimp_paradigm}.jsonl"]
     root = Path(snapshot_download(REPO, repo_type="dataset", revision=REVISION,
                                   allow_patterns=patterns, cache_dir=args.cache_dir))
     scoring = model, tok, device, args.batch_size, args.limit_per_file
@@ -131,22 +139,26 @@ def main():
         files = {}
         paths = sorted((root / base / folder).glob("*.jsonl"))
         expected = 67 if task == "blimp" else (1 if args.fast else 3)
+        if args.blimp_paradigm:
+            paths = [path for path in paths if path.stem == args.blimp_paradigm]
+            expected = 1
         if len(paths) != expected:
             raise ValueError(f"Expected {expected} {task} files, found {len(paths)}")
         for path in tqdm(paths, desc=task):
             with path.open(encoding="utf-8") as lines:
                 files[path.stem] = evaluate_file(task, path.stem, lines, *scoring)
-        results["tasks"][task] = summarize(files, split)
-    files = {}
-    with ZipFile(root / EWOK) as archive:
-        members = sorted(name for name in archive.namelist() if name.endswith(".jsonl"))
-        if len(members) != 11:
-            raise ValueError("Expected all 11 EWoK domains in the FAST archive")
-        for name in tqdm(members, desc="ewok"):
-            key = Path(name).stem
-            with archive.open(name, pwd=b"BabyLM2025") as lines:
-                files[key] = evaluate_file("ewok", key, lines, *scoring)
-    results["tasks"]["ewok"] = summarize(files, "fast_eval")
+        results["tasks"][task] = summarize(files, args.blimp_paradigm or split)
+    if not args.blimp_paradigm:
+        files = {}
+        with ZipFile(root / EWOK) as archive:
+            members = sorted(name for name in archive.namelist() if name.endswith(".jsonl"))
+            if len(members) != 11:
+                raise ValueError("Expected all 11 EWoK domains in the FAST archive")
+            for name in tqdm(members, desc="ewok"):
+                key = Path(name).stem
+                with archive.open(name, pwd=b"BabyLM2025") as lines:
+                    files[key] = evaluate_file("ewok", key, lines, *scoring)
+        results["tasks"]["ewok"] = summarize(files, "fast_eval")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     tmp = args.out.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(results, indent=2, allow_nan=False) + "\n")
