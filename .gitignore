@@ -1,0 +1,15 @@
+data/
+runs/
+.venv/
+.bg-logs/
+__pycache__/
+*.py[cod]
+*.pt
+*.bin
+*.npy
+.pytest_cache/
+eval_data/
+eval_results.json
+.codex-*.txt
+*.tmp
+*.log

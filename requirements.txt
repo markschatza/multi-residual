@@ -1,0 +1,7 @@
+# A compatible PyTorch installation in a cloud GPU image also satisfies this dependency.
+torch>=2.5,<3
+tokenizers==0.22.2
+huggingface_hub>=0.34,<2
+numpy>=1.26
+tqdm>=4.66
+pytest>=8
